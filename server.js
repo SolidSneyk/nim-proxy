@@ -37,6 +37,8 @@ app.use((req, res, next) => {
 // Si algún ID da error 404, corrígelo copiándolo del catálogo de NVIDIA.
 const MODEL_IDS = [
   'moonshotai/kimi-k3.1-pro',
+  'z-ai/glm-5.3',
+  'z-ai/glm-5.3-flash',
   'deepseek-ai/deepseek-v4.1-flash',
   'deepseek-ai/deepseek-v4-pro',
   'meta/llama-3.1-405b-instruct',
