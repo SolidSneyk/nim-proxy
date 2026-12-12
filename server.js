@@ -176,10 +176,16 @@ app.post('/v1/chat/completions', async (req, res) => {
     // Kimi K3.1 Pro: parámetros fijos y razonamiento siempre activo.
     // - top_p = 0.95 y penalizaciones en 0 (NVIDIA devuelve 400 con otros valores)
     // - mínimo de tokens para que no se gasten todos pensando (respuesta vacía)
-    if (nimModel.toLowerCase().includes('kimi-k3')) {
+    const modelLower = nimModel.toLowerCase();
+    if (modelLower.includes('kimi-k3')) {
       nimRequest.top_p = 0.95;
       delete nimRequest.frequency_penalty;
       delete nimRequest.presence_penalty;
+    }
+
+    // Modelos de razonamiento (Kimi K3 y GLM-5.3): necesitan más tokens para que
+    // no se gasten todos pensando y la respuesta llegue vacía.
+    if (modelLower.includes('kimi-k3') || modelLower.includes('glm-5.3')) {
       const minTokens = parseInt(process.env.KIMI_MIN_TOKENS || '3000', 10);
       if (!nimRequest.max_tokens || nimRequest.max_tokens < minTokens) {
         nimRequest.max_tokens = minTokens;
@@ -212,6 +218,20 @@ app.post('/v1/chat/completions', async (req, res) => {
     } else {
       // Non-streaming response
       const response = await postToNim(nimRequest, apiKey, false);
+
+      // Diagnóstico: ¿llegó texto o vino vacío? (sin mostrar el contenido)
+      try {
+        const choice = response.data.choices && response.data.choices[0];
+        const msg = (choice && choice.message) || {};
+        console.log(
+          '  resultado:',
+          JSON.stringify({
+            finish_reason: choice && choice.finish_reason,
+            content_chars: (msg.content || '').length,
+            reasoning_chars: (msg.reasoning_content || msg.reasoning || '').length
+          })
+        );
+      } catch (e) { /* ignorar */ }
 
       // Return NVIDIA NIM response as-is (already in OpenAI format)
       res.json(response.data);
