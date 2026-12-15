@@ -20,12 +20,72 @@ app.use((req, res, next) => {
   next();
 });
 
-// Lee el JSON de la petición y guarda el texto original (rawBody) para poder
-// diagnosticar si llega roto.
-app.use(express.json({
-  limit: '10mb',
-  verify: (req, res, buf) => { req.rawBody = buf; }
-}));
+// Intenta reparar un JSON con comillas sin escapar dentro de los textos
+// (lo que está mandando Chub). Solo se usa si el JSON normal falla.
+function repairJson(s) {
+  let out = '';
+  let inStr = false;
+  let strStart = 0;
+  const n = s.length;
+  for (let i = 0; i < n; i++) {
+    const c = s[i];
+    if (!inStr) {
+      out += c;
+      if (c === '"') { inStr = true; strStart = out.length; }
+      continue;
+    }
+    if (c === '\\') {            // secuencia de escape válida: se copia tal cual
+      out += c + (i + 1 < n ? s[i + 1] : '');
+      i++;
+      continue;
+    }
+    if (c === '"') {
+      const rest = s.slice(i + 1, i + 60);
+      const content = out.slice(strStart);
+      const endsString =
+        /^\s*(,\s*("|\{|\[|-?\d|true|false|null)|\}|\]|$)/.test(rest) ||
+        (/^\s*:/.test(rest) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(content));
+      if (endsString) { out += c; inStr = false; }
+      else { out += '\\"'; }     // comilla "suelta" dentro del texto: se escapa
+      continue;
+    }
+    if (c === '\n') { out += '\\n'; continue; }
+    if (c === '\r') { out += '\\r'; continue; }
+    if (c === '\t') { out += '\\t'; continue; }
+    out += c;
+  }
+  return out;
+}
+
+// Lee el cuerpo como texto y lo convierte a JSON. Si viene roto, intenta repararlo.
+app.use(express.text({ type: () => true, limit: '20mb' }));
+app.use((req, res, next) => {
+  if (typeof req.body !== 'string') { req.body = req.body || {}; return next(); }
+  const raw = req.body;
+  req.rawBody = Buffer.from(raw, 'utf8');
+  if (!raw.trim()) { req.body = {}; return next(); }
+  try {
+    req.body = JSON.parse(raw);
+    return next();
+  } catch (e1) {
+    try {
+      req.body = JSON.parse(repairJson(raw));
+      console.log('  JSON roto reparado automáticamente (comillas sin escapar)');
+      return next();
+    } catch (e2) {
+      const m = /position (\d+)/.exec(e1.message || '');
+      let ctx = '';
+      if (m) {
+        const pos = parseInt(m[1], 10);
+        ctx = JSON.stringify(raw.slice(Math.max(0, pos - 80), pos + 80));
+      }
+      console.error('JSON inválido y no se pudo reparar | largo:', raw.length, '| cerca del error:', ctx);
+      return res.status(400).json({
+        error: { message: 'Invalid JSON body sent by the client', type: 'invalid_request_error' }
+      });
+    }
+  }
+});
 
 // Registro simple de peticiones (aparece en la pestaña Logs gratuita de Render).
 // No muestra la API key ni el contenido de los mensajes.
