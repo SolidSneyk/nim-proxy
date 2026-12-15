@@ -2,20 +2,8 @@ const express = require('express');
 const axios = require('axios');
 const app = express();
 
-app.use(express.json({ limit: '10mb' }));
-
-// Registro simple de peticiones (aparece en la pestaña Logs gratuita de Render).
-// No muestra la API key ni el contenido de los mensajes.
-app.use((req, res, next) => {
-  const model = req.body && req.body.model ? ` model=${req.body.model}` : '';
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}${model}`);
-  res.on('finish', () => {
-    console.log(`  -> ${req.method} ${req.url} respondió ${res.statusCode}`);
-  });
-  next();
-});
-
-// CORS middleware
+// CORS primero: así, incluso si algo falla después (por ejemplo un JSON roto),
+// la respuesta lleva las cabeceras CORS y Chub puede leer el error real.
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -29,6 +17,24 @@ app.use((req, res, next) => {
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
   }
+  next();
+});
+
+// Lee el JSON de la petición y guarda el texto original (rawBody) para poder
+// diagnosticar si llega roto.
+app.use(express.json({
+  limit: '10mb',
+  verify: (req, res, buf) => { req.rawBody = buf; }
+}));
+
+// Registro simple de peticiones (aparece en la pestaña Logs gratuita de Render).
+// No muestra la API key ni el contenido de los mensajes.
+app.use((req, res, next) => {
+  const model = req.body && req.body.model ? ` model=${req.body.model}` : '';
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}${model}`);
+  res.on('finish', () => {
+    console.log(`  -> ${req.method} ${req.url} respondió ${res.statusCode}`);
+  });
   next();
 });
 
@@ -294,6 +300,21 @@ app.post('/v1/completions', async (req, res) => {
 
 // Error handling middleware
 app.use((err, req, res, next) => {
+  // JSON roto o cortado enviado por el cliente (por ejemplo Chub)
+  if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
+    const raw = req.rawBody ? req.rawBody.toString('utf8') : '';
+    const m = /position (\d+)/.exec(err.message || '');
+    let ctx = '';
+    if (m && raw) {
+      const pos = parseInt(m[1], 10);
+      ctx = JSON.stringify(raw.slice(Math.max(0, pos - 80), pos + 80));
+    }
+    console.error('JSON inválido recibido de', req.headers['origin'] || 'desconocido',
+      '| largo:', raw.length, '| texto cerca del error:', ctx);
+    return res.status(400).json({
+      error: { message: 'Invalid JSON body sent by the client', type: 'invalid_request_error' }
+    });
+  }
   console.error('Unhandled error:', err);
   res.status(500).json({
     error: {
