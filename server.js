@@ -2,12 +2,13 @@ const express = require('express');
 const axios = require('axios');
 const app = express();
 
-// CORS primero: así, incluso si algo falla después (por ejemplo un JSON roto),
-// la respuesta lleva las cabeceras CORS y Chub puede leer el error real.
+// ---------------------------------------------------------------------------
+// CORS primero: así, incluso si algo falla después, la respuesta lleva las
+// cabeceras CORS y el navegador puede leer el error real.
+// ---------------------------------------------------------------------------
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  // Acepta cualquier cabecera extra que el navegador pida en el preflight
   res.header(
     'Access-Control-Allow-Headers',
     req.headers['access-control-request-headers'] || 'Content-Type, Authorization'
@@ -20,8 +21,8 @@ app.use((req, res, next) => {
   next();
 });
 
-// Intenta reparar un JSON con comillas sin escapar dentro de los textos
-// (lo que está mandando Chub). Solo se usa si el JSON normal falla.
+// Repara un JSON con comillas "sueltas" dentro de los textos (lo que manda Chub
+// a veces). Solo se usa si el JSON normal falla.
 function repairJson(s) {
   let out = '';
   let inStr = false;
@@ -34,7 +35,7 @@ function repairJson(s) {
       if (c === '"') { inStr = true; strStart = out.length; }
       continue;
     }
-    if (c === '\\') {            // secuencia de escape válida: se copia tal cual
+    if (c === '\\') {
       out += c + (i + 1 < n ? s[i + 1] : '');
       i++;
       continue;
@@ -46,7 +47,7 @@ function repairJson(s) {
         /^\s*(,\s*("|\{|\[|-?\d|true|false|null)|\}|\]|$)/.test(rest) ||
         (/^\s*:/.test(rest) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(content));
       if (endsString) { out += c; inStr = false; }
-      else { out += '\\"'; }     // comilla "suelta" dentro del texto: se escapa
+      else { out += '\\"'; }
       continue;
     }
     if (c === '\n') { out += '\\n'; continue; }
@@ -57,12 +58,11 @@ function repairJson(s) {
   return out;
 }
 
-// Lee el cuerpo como texto y lo convierte a JSON. Si viene roto, intenta repararlo.
+// Lee el cuerpo como texto y lo convierte a JSON (reparándolo si hace falta).
 app.use(express.text({ type: () => true, limit: '20mb' }));
 app.use((req, res, next) => {
   if (typeof req.body !== 'string') { req.body = req.body || {}; return next(); }
   const raw = req.body;
-  req.rawBody = Buffer.from(raw, 'utf8');
   if (!raw.trim()) { req.body = {}; return next(); }
   try {
     req.body = JSON.parse(raw);
@@ -87,7 +87,7 @@ app.use((req, res, next) => {
   }
 });
 
-// Registro simple de peticiones (aparece en la pestaña Logs gratuita de Render).
+// Registro simple de peticiones (pestaña Logs gratuita de Render).
 // No muestra la API key ni el contenido de los mensajes.
 app.use((req, res, next) => {
   const model = req.body && req.body.model ? ` model=${req.body.model}` : '';
@@ -98,27 +98,30 @@ app.use((req, res, next) => {
   next();
 });
 
-// Lista de modelos que aparecerán en /v1/models (y en el desplegable de Chub).
-// IMPORTANTE: los IDs deben coincidir EXACTO con build.nvidia.com.
-// Si algún ID da error 404, corrígelo copiándolo del catálogo de NVIDIA.
+// ---------------------------------------------------------------------------
+// Modelos. IDs EXACTOS de build.nvidia.com; si alguno da 404, corrígelo aquí.
+// Los Llama 3.x y Mixtral se quitaron porque NVIDIA los retiró del nivel gratis.
+// ---------------------------------------------------------------------------
 const MODEL_IDS = [
   'moonshotai/kimi-k3.1-pro',
-  'z-ai/glm-5.3',
   'z-ai/glm-5.3-flash',
   'deepseek-ai/deepseek-v4.1-flash',
   'deepseek-ai/deepseek-v4-pro',
-  'meta/llama-3.1-405b-instruct',
-  'meta/llama-3.1-70b-instruct',
-  'meta/llama-3.1-8b-instruct',
-  'mistralai/mixtral-8x7b-instruct-v0.1'
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'nvidia/nemotron-3-super-120b-a12b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'minimaxai/minimax-m3.1-flash',
+  'mistralai/mistral-large-4-1t-a52b'
 ];
 
 // Modelo de respaldo: se usa si el cliente (por ejemplo Chub) manda un nombre
 // que no es un ID de NVIDIA (sin "/"), como "gpt-4o".
-// Se puede cambiar con la variable de entorno DEFAULT_MODEL en Render.
 const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'moonshotai/kimi-k3.1-pro';
 
 const NIM_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
+const RETRYABLE = new Set([429, 502, 503, 504]);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Lee el cuerpo de un error de NVIDIA (puede venir como stream, texto u objeto)
 async function readErrorBody(data) {
@@ -134,13 +137,16 @@ async function readErrorBody(data) {
   try { return JSON.stringify(data); } catch (e) { return ''; }
 }
 
-// Envía la petición a NVIDIA. Si NVIDIA responde 400 diciendo que un parámetro
-// "is fixed at X" (fijo en X), lo corrige solo y reintenta (hasta 6 veces).
+// Envía la petición a NVIDIA.
+//  - Si responde 400 con "`X` is fixed at Y", corrige el parámetro y reintenta.
+//  - Si responde 429/502/503/504 (saturación), reintenta hasta 2 veces.
 async function postToNim(body, apiKey, stream) {
   const fixed = new Set();
-  for (let attempt = 0; attempt < 6; attempt++) {
+  let retries = 0;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const t0 = Date.now();
     try {
-      return await axios.post(NIM_URL, body, {
+      const response = await axios.post(NIM_URL, body, {
         headers: {
           'Authorization': `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
@@ -148,28 +154,106 @@ async function postToNim(body, apiKey, stream) {
         },
         responseType: stream ? 'stream' : 'json'
       });
+      console.log(`  NVIDIA respondió ${response.status} en ${Date.now() - t0} ms`);
+      return response;
     } catch (error) {
-      if (!error.response || error.response.status !== 400) throw error;
+      if (!error.response) throw error;
+      const status = error.response.status;
+      console.log(`  NVIDIA respondió ${status} en ${Date.now() - t0} ms`);
 
       const raw = await readErrorBody(error.response.data);
-      const m = raw.match(/`([a-z_]+)` is fixed at ([-\d.]+)/i);
 
-      if (m && !fixed.has(m[1])) {
-        fixed.add(m[1]);
-        console.log(`  auto-fix: ${m[1]} -> ${m[2]}`);
-        body[m[1]] = Number(m[2]);
+      if (RETRYABLE.has(status) && retries < 2) {
+        retries++;
+        console.log(`  reintento ${retries} por error ${status}`);
+        await sleep(1500 * retries);
         continue;
+      }
+
+      if (status === 400) {
+        const m = raw.match(/`([a-z_]+)` is fixed at ([-\d.]+)/i);
+        if (m && !fixed.has(m[1])) {
+          fixed.add(m[1]);
+          console.log(`  auto-fix: ${m[1]} -> ${m[2]}`);
+          body[m[1]] = Number(m[2]);
+          continue;
+        }
       }
 
       let parsed;
       try { parsed = JSON.parse(raw); } catch (e) {
         parsed = { error: { message: raw || 'Upstream error', type: 'upstream_error' } };
       }
-      error.upstream = { status: 400, data: parsed };
+      error.upstream = { status, data: parsed };
       throw error;
     }
   }
   throw new Error('Demasiados reintentos al corregir parámetros');
+}
+
+// Lee el stream (SSE) de NVIDIA y lo junta en una sola respuesta tipo OpenAI.
+// Solo interpreta las líneas con texto final, motivo de fin o uso de tokens;
+// las de "razonamiento" se saltan.
+function streamToJson(stream, onActivity) {
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    let content = '';
+    let finish = null;
+    let id = null;
+    let modelName = null;
+    let created = null;
+    let usage = null;
+    let reasoningApprox = 0;
+
+    stream.setEncoding('utf8');
+    stream.on('data', (chunk) => {
+      onActivity();
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+
+        const hasContent = data.includes('"content":"');
+        const hasFinish = data.includes('"finish_reason":"');
+        const hasUsage = data.includes('"usage":{');
+        if (!hasContent && !hasFinish && !hasUsage) {
+          if (data.includes('"reasoning')) reasoningApprox += data.length;
+          continue;
+        }
+        let obj;
+        try { obj = JSON.parse(data); } catch (e) { continue; }
+        id = id || obj.id;
+        modelName = modelName || obj.model;
+        created = created || obj.created;
+        const ch = obj.choices && obj.choices[0];
+        if (ch) {
+          if (ch.delta && typeof ch.delta.content === 'string') content += ch.delta.content;
+          if (ch.finish_reason) finish = ch.finish_reason;
+        }
+        if (obj.usage) usage = obj.usage;
+      }
+    });
+    stream.on('error', reject);
+    stream.on('end', () => {
+      const result = {
+        id: id || 'chatcmpl-proxy',
+        object: 'chat.completion',
+        created: created || Math.floor(Date.now() / 1000),
+        model: modelName || 'nvidia-nim',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content },
+          finish_reason: finish || 'stop'
+        }]
+      };
+      if (usage) result.usage = usage;
+      resolve({ result, contentChars: content.length, reasoningApprox, finish: finish || 'stop' });
+    });
+  });
 }
 
 // Health check endpoint
@@ -210,55 +294,43 @@ app.post('/v1/chat/completions', async (req, res) => {
     const apiKey = authHeader.substring(7);
     const { messages, model, stream, temperature, max_tokens, top_p, frequency_penalty, presence_penalty } = req.body;
 
-    // Validate required fields
     if (!messages || !Array.isArray(messages)) {
       return res.status(400).json({
         error: { message: 'Messages array is required', type: 'invalid_request_error' }
       });
     }
 
-    // Si el modelo trae "/" se respeta (ID real de NVIDIA).
-    // Si no, se usa el modelo de respaldo.
+    // Si el modelo trae "/" se respeta (ID real de NVIDIA). Si no, se usa el de respaldo.
     const nimModel = (model && model.includes('/')) ? model : DEFAULT_MODEL;
+    const clientWantsStream = !!stream;
 
-    // Build NVIDIA NIM request
     const nimRequest = {
       model: nimModel,
       messages: messages,
       temperature: temperature !== undefined ? temperature : 0.7,
       top_p: top_p !== undefined ? top_p : 1,
       max_tokens: max_tokens !== undefined ? max_tokens : 1024,
-      stream: stream || false
+      stream: true // siempre en stream hacia NVIDIA: evita cortes por respuestas lentas
     };
+    if (frequency_penalty !== undefined) nimRequest.frequency_penalty = frequency_penalty;
+    if (presence_penalty !== undefined) nimRequest.presence_penalty = presence_penalty;
 
-    // Add optional parameters if provided
-    if (frequency_penalty !== undefined) {
-      nimRequest.frequency_penalty = frequency_penalty;
-    }
-    if (presence_penalty !== undefined) {
-      nimRequest.presence_penalty = presence_penalty;
-    }
-
-    // Kimi K3.1 Pro: parámetros fijos y razonamiento siempre activo.
-    // - top_p = 0.95 y penalizaciones en 0 (NVIDIA devuelve 400 con otros valores)
-    // - mínimo de tokens para que no se gasten todos pensando (respuesta vacía)
+    // Kimi K3.1 Pro: top_p fijo en 0.95 y penalizaciones en 0.
     const modelLower = nimModel.toLowerCase();
     if (modelLower.includes('kimi-k3')) {
       nimRequest.top_p = 0.95;
       delete nimRequest.frequency_penalty;
       delete nimRequest.presence_penalty;
     }
-
-    // Modelos de razonamiento (Kimi K3 y GLM-5.3): necesitan más tokens para que
-    // no se gasten todos pensando y la respuesta llegue vacía.
+    // Modelos de razonamiento (Kimi K3 y GLM-5.3): mínimo de tokens para que no se
+    // gasten todos pensando y la respuesta llegue vacía o cortada.
     if (modelLower.includes('kimi-k3') || modelLower.includes('glm-5.3')) {
-      const minTokens = parseInt(process.env.KIMI_MIN_TOKENS || '3000', 10);
+      const minTokens = parseInt(process.env.KIMI_MIN_TOKENS || '8000', 10);
       if (!nimRequest.max_tokens || nimRequest.max_tokens < minTokens) {
         nimRequest.max_tokens = minTokens;
       }
     }
 
-    // Resumen para depurar (sin mostrar el contenido de los mensajes ni la key)
     console.log(
       '  params:',
       JSON.stringify({
@@ -266,89 +338,71 @@ app.post('/v1/chat/completions', async (req, res) => {
         temperature: nimRequest.temperature,
         top_p: nimRequest.top_p,
         max_tokens: nimRequest.max_tokens,
-        stream: nimRequest.stream,
+        cliente_stream: clientWantsStream,
         n_messages: messages.length,
         roles: messages.map((m) => m.role).join(',')
       })
     );
 
-    if (stream) {
-      // Streaming response
-      const response = await postToNim(nimRequest, apiKey, true);
+    const response = await postToNim(nimRequest, apiKey, true);
 
+    if (clientWantsStream) {
+      // El cliente pidió stream: se reenvía tal cual.
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
-
       response.data.pipe(res);
-    } else {
-      // Non-streaming response
-      const response = await postToNim(nimRequest, apiKey, false);
+      return;
+    }
 
-      // Diagnóstico: ¿llegó texto o vino vacío? (sin mostrar el contenido)
-      try {
-        const choice = response.data.choices && response.data.choices[0];
-        const msg = (choice && choice.message) || {};
-        console.log(
-          '  resultado:',
-          JSON.stringify({
-            finish_reason: choice && choice.finish_reason,
-            content_chars: (msg.content || '').length,
-            reasoning_chars: (msg.reasoning_content || msg.reasoning || '').length
-          })
-        );
-      } catch (e) { /* ignorar */ }
-
-      // Return NVIDIA NIM response as-is (already in OpenAI format)
-      res.json(response.data);
+    // El cliente NO pidió stream: se junta todo y se responde como JSON normal.
+    // Mientras tanto se envían espacios en blanco (JSON válido) para que la
+    // conexión no se corte por inactividad.
+    res.status(200);
+    res.setHeader('Content-Type', 'application/json');
+    res.write(' ');
+    let last = Date.now();
+    try {
+      const agg = await streamToJson(response.data, () => {
+        const now = Date.now();
+        if (now - last > 5000) { last = now; res.write(' '); }
+      });
+      console.log(
+        '  resultado:',
+        JSON.stringify({
+          finish_reason: agg.finish,
+          content_chars: agg.contentChars,
+          reasoning_bytes_aprox: agg.reasoningApprox
+        })
+      );
+      res.end(JSON.stringify(agg.result));
+    } catch (e) {
+      console.error('Error leyendo la respuesta de NVIDIA:', e && e.message);
+      res.end(JSON.stringify({
+        error: { message: (e && e.message) || 'Upstream error', type: 'upstream_error' }
+      }));
     }
   } catch (error) {
     console.error('Error proxying request:', error.message);
 
+    if (res.headersSent) {
+      try { res.end(); } catch (e) { /* ignorar */ }
+      return;
+    }
+
     if (error.response) {
       const status = error.response.status;
       let data = error.upstream ? error.upstream.data : null;
-
       if (!data) {
         const raw = await readErrorBody(error.response.data);
         try { data = JSON.parse(raw); } catch (e) {
           data = { error: { message: raw || 'Upstream error', type: 'upstream_error' } };
         }
       }
-
       console.error('NVIDIA respondió con error:', status, JSON.stringify(data).slice(0, 1500));
       return res.status(status).json(data);
     }
 
-    // Generic error response
-    res.status(500).json({
-      error: {
-        message: error.message || 'Internal server error',
-        type: 'server_error'
-      }
-    });
-  }
-});
-
-// Completions endpoint (legacy, redirects to chat completions)
-app.post('/v1/completions', async (req, res) => {
-  try {
-    const { prompt, ...otherParams } = req.body;
-
-    // Convert prompt to messages format
-    const messages = [{ role: 'user', content: prompt }];
-
-    // Forward to chat completions endpoint
-    req.body = {
-      messages,
-      ...otherParams
-    };
-
-    return app._router.handle(
-      { ...req, url: '/v1/chat/completions', method: 'POST' },
-      res
-    );
-  } catch (error) {
     res.status(500).json({
       error: {
         message: error.message || 'Internal server error',
@@ -360,22 +414,8 @@ app.post('/v1/completions', async (req, res) => {
 
 // Error handling middleware
 app.use((err, req, res, next) => {
-  // JSON roto o cortado enviado por el cliente (por ejemplo Chub)
-  if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
-    const raw = req.rawBody ? req.rawBody.toString('utf8') : '';
-    const m = /position (\d+)/.exec(err.message || '');
-    let ctx = '';
-    if (m && raw) {
-      const pos = parseInt(m[1], 10);
-      ctx = JSON.stringify(raw.slice(Math.max(0, pos - 80), pos + 80));
-    }
-    console.error('JSON inválido recibido de', req.headers['origin'] || 'desconocido',
-      '| largo:', raw.length, '| texto cerca del error:', ctx);
-    return res.status(400).json({
-      error: { message: 'Invalid JSON body sent by the client', type: 'invalid_request_error' }
-    });
-  }
   console.error('Unhandled error:', err);
+  if (res.headersSent) return;
   res.status(500).json({
     error: {
       message: 'Internal server error',
