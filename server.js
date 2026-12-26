@@ -344,7 +344,48 @@ app.post('/v1/chat/completions', async (req, res) => {
       })
     );
 
-    const response = await postToNim(nimRequest, apiKey, true);
+    // Si el cliente NO pidió stream y NVIDIA tarda en responder (cola), se abre la
+    // respuesta con espacios en blanco (JSON válido) para que el navegador no
+    // cierre la conexión por inactividad. Si luego hay un error, se entrega como
+    // JSON dentro de esa misma respuesta.
+    const keepAfterMs = parseInt(process.env.KEEPALIVE_AFTER_MS || '15000', 10);
+    let committed = false;
+    let keepTimer = null;
+    const stopKeep = () => {
+      if (keepTimer) { clearTimeout(keepTimer); clearInterval(keepTimer); keepTimer = null; }
+    };
+    if (!clientWantsStream) {
+      keepTimer = setTimeout(() => {
+        committed = true;
+        res.status(200);
+        res.setHeader('Content-Type', 'application/json');
+        res.write(' ');
+        keepTimer = setInterval(() => { try { res.write(' '); } catch (e) { /* ignorar */ } }, 10000);
+      }, keepAfterMs);
+    }
+
+    let response;
+    try {
+      response = await postToNim(nimRequest, apiKey, true);
+    } catch (e) {
+      stopKeep();
+      if (committed) {
+        let data = e.upstream ? e.upstream.data : null;
+        if (!data && e.response) {
+          const raw = await readErrorBody(e.response.data);
+          try { data = JSON.parse(raw); } catch (e2) {
+            data = { error: { message: raw || 'Upstream error', type: 'upstream_error' } };
+          }
+        }
+        if (!data) data = { error: { message: e.message || 'Upstream error', type: 'upstream_error' } };
+        console.error('NVIDIA respondió con error (tras espera):',
+          e.response ? e.response.status : '-', JSON.stringify(data).slice(0, 1500));
+        res.end(JSON.stringify(data));
+        return;
+      }
+      throw e;
+    }
+    stopKeep();
 
     if (clientWantsStream) {
       // El cliente pidió stream: se reenvía tal cual.
@@ -358,9 +399,11 @@ app.post('/v1/chat/completions', async (req, res) => {
     // El cliente NO pidió stream: se junta todo y se responde como JSON normal.
     // Mientras tanto se envían espacios en blanco (JSON válido) para que la
     // conexión no se corte por inactividad.
-    res.status(200);
-    res.setHeader('Content-Type', 'application/json');
-    res.write(' ');
+    if (!committed) {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/json');
+      res.write(' ');
+    }
     let last = Date.now();
     try {
       const agg = await streamToJson(response.data, () => {
